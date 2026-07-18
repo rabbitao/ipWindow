@@ -123,10 +123,12 @@ let popoverHideTimer = null;
 let lastInfo = null; // most recent successful lookup
 let detailNotification = null;
 let detailNotificationTimer = null;
+let refreshInFlight = null; // shared by every manual, scheduled, and network-triggered refresh
 
 // ---------- Taskbar overlay state (Windows 11) ----------
 let taskbarHwnd = null; // BigInt HWND of our overlay window
 let taskbarTimer = null; // periodic reposition / z-order assert
+let fullscreenTimer = null; // quick fullscreen polling (same app can enter F11 without a focus event)
 let taskbarTick = 0;
 let reassertTimer = null; // delayed z-order re-assert after a foreground change
 let dragTimer = null; // active while the user drags the widget
@@ -134,6 +136,7 @@ let dragSafetyTimer = null; // hard stop so a missed mouse-up can't wedge the dr
 let draggingTaskbar = false;
 let dragGrabDX = 0; // cursor-x minus window-x at drag start
 let taskbarWidgetWidth = TASKBAR_WIDGET_WIDTH; // current width (DIP), driven by content
+let taskbarHiddenForFullscreen = false;
 
 // ---------- IP lookup ----------
 // ip-api.com (free, no key). Returns the public IP of the requester + geo info.
@@ -204,16 +207,27 @@ function broadcast(channel, payload) {
   }
 }
 
-async function refreshAndSend() {
-  broadcast('ip:loading');
-  try {
-    const info = await fetchIpInfo();
-    lastInfo = { ...info, time: Date.now() };
-    broadcast('ip:update', lastInfo);
-    updateTrayTitle();
-  } catch (e) {
-    broadcast('ip:error', { message: e.message, time: Date.now() });
-  }
+function refreshAndSend() {
+  // The refresh button, timer, network watcher, and startup path can all fire
+  // at nearly the same time. Share one request so they cannot accumulate
+  // pending sockets and response buffers (or let an older response win).
+  if (refreshInFlight) return refreshInFlight;
+
+  refreshInFlight = (async () => {
+    broadcast('ip:loading');
+    try {
+      const info = await fetchIpInfo();
+      lastInfo = { ...info, time: Date.now() };
+      broadcast('ip:update', lastInfo);
+      updateTrayTitle();
+    } catch (e) {
+      broadcast('ip:error', { message: e.message, time: Date.now() });
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+
+  return refreshInFlight;
 }
 
 // ---------- Network-change auto refresh ----------
@@ -224,6 +238,7 @@ async function refreshAndSend() {
 let lastNetSig = null; // null = baseline not established yet
 let netWatchTimer = null;
 let netChangeDebounce = null;
+let netSigInFlight = false;
 
 // Signature of every non-internal interface address. Captures connect /
 // disconnect and proxy adapters (Clash/V2Ray TUN etc.) appearing or vanishing.
@@ -266,7 +281,18 @@ function onNetSig(sig) {
 }
 
 function startNetworkWatch() {
-  const tick = () => computeNetSig().then(onNetSig).catch(() => {});
+  const tick = async () => {
+    // Proxy/PAC resolution can take longer than the polling cadence. Never
+    // queue another resolver while the current one still owns native resources.
+    if (netSigInFlight) return;
+    netSigInFlight = true;
+    try {
+      onNetSig(await computeNetSig());
+    } catch {}
+    finally {
+      netSigInFlight = false;
+    }
+  };
   tick(); // establish the baseline now
   netWatchTimer = setInterval(tick, 3000);
 }
@@ -332,6 +358,8 @@ function createFloatingWindow() {
 }
 
 function createTaskbarWindow() {
+  taskbarHwnd = null;
+  taskbarHiddenForFullscreen = false;
   win = new BrowserWindow({
     width: taskbarWidgetWidth,
     height: 48,
@@ -375,11 +403,13 @@ function createTaskbarWindow() {
       createFloatingWindow();
       return;
     }
-    win.showInactive();
+    syncTaskbarFullscreenVisibility();
+    if (!taskbarHiddenForFullscreen) win.showInactive();
     taskbarWin.refreshWidgetsButton();
     // Re-assert placement + z-order every second to follow taskbar resize / DPI
     // / theme / explorer restarts.
     taskbarTimer = setInterval(onTaskbarTick, 1000);
+    fullscreenTimer = setInterval(syncTaskbarFullscreenVisibility, 250);
     // Activating another app reshuffles the z-order and lets the (topmost)
     // taskbar paint over our (also-topmost) overlay. Re-assert immediately on
     // every foreground change so the widget doesn't blink out until the next
@@ -440,8 +470,28 @@ function setTaskbarWidth(width) {
   if (!draggingTaskbar) positionTaskbarWidget();
 }
 
+// Our overlay normally sits in a topmost z-band so it remains visible above
+// the taskbar. Suppress it while another application owns a fullscreen monitor,
+// then restore it as soon as that application leaves fullscreen or loses focus.
+function syncTaskbarFullscreenVisibility() {
+  if (!win || win.isDestroyed() || !taskbarHwnd) return;
+  const shouldHide = taskbarWin.hasFullscreenForeground(taskbarHwnd);
+  if (shouldHide === taskbarHiddenForFullscreen) return;
+
+  taskbarHiddenForFullscreen = shouldHide;
+  if (shouldHide) {
+    if (popover && !popover.isDestroyed()) popover.hide();
+    win.hide();
+    return;
+  }
+
+  if (positionTaskbarWidget()) win.showInactive();
+}
+
 function onTaskbarTick() {
   if (!win || win.isDestroyed() || draggingTaskbar) return;
+  syncTaskbarFullscreenVisibility();
+  if (taskbarHiddenForFullscreen) return;
   positionTaskbarWidget();
   if (taskbarHwnd) taskbarWin.assertTopmost(taskbarHwnd);
   // Re-check the weather button every ~10s (it appears/disappears or changes
@@ -454,11 +504,15 @@ function onTaskbarTick() {
 // the event, so a single immediate call can lose the race.
 function reassertTaskbarTopmost() {
   if (!win || win.isDestroyed() || draggingTaskbar || !taskbarHwnd) return;
+  syncTaskbarFullscreenVisibility();
+  if (taskbarHiddenForFullscreen) return;
   taskbarWin.assertTopmost(taskbarHwnd);
   if (reassertTimer) clearTimeout(reassertTimer);
   reassertTimer = setTimeout(() => {
     reassertTimer = null;
     if (win && !win.isDestroyed() && !draggingTaskbar && taskbarHwnd) {
+      syncTaskbarFullscreenVisibility();
+      if (taskbarHiddenForFullscreen) return;
       taskbarWin.assertTopmost(taskbarHwnd);
     }
   }, 50);
@@ -723,6 +777,10 @@ function createTray() {
   const showWindow = () => {
     if (!win || win.isDestroyed()) return;
     if (win.isMinimized()) win.restore();
+    if (mode === 'taskbar') {
+      syncTaskbarFullscreenVisibility();
+      if (taskbarHiddenForFullscreen) return;
+    }
     win.show();
     win.setAlwaysOnTop(true, 'screen-saver');
   };
@@ -802,6 +860,7 @@ app.on('before-quit', () => {
   if (netWatchTimer) clearInterval(netWatchTimer);
   if (netChangeDebounce) clearTimeout(netChangeDebounce);
   if (taskbarTimer) clearInterval(taskbarTimer);
+  if (fullscreenTimer) clearInterval(fullscreenTimer);
   closeDetailNotification();
   clearDragTimers();
   if (reassertTimer) clearTimeout(reassertTimer);

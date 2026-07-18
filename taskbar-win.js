@@ -25,6 +25,12 @@ const RECT = koffi.struct('RECT', {
   right: 'long',
   bottom: 'long',
 });
+const MONITORINFO = koffi.struct('MONITORINFO', {
+  cbSize: 'uint32',
+  rcMonitor: RECT,
+  rcWork: RECT,
+  dwFlags: 'uint32',
+});
 
 const FindWindowW = user32.func('FindWindowW', 'uintptr_t', ['str16', 'str16']);
 const FindWindowExW = user32.func('FindWindowExW', 'uintptr_t', [
@@ -37,6 +43,11 @@ const SetWindowPos = user32.func('SetWindowPos', 'bool', [
   'uintptr_t', 'uintptr_t', 'int', 'int', 'int', 'int', 'uint',
 ]);
 const GetAsyncKeyState = user32.func('GetAsyncKeyState', 'short', ['int']);
+const GetForegroundWindow = user32.func('GetForegroundWindow', 'uintptr_t', []);
+const MonitorFromWindow = user32.func('MonitorFromWindow', 'uintptr_t', ['uintptr_t', 'uint']);
+const GetMonitorInfoW = user32.func('GetMonitorInfoW', 'bool', [
+  'uintptr_t', koffi.out(koffi.pointer(MONITORINFO)),
+]);
 
 // WinEvent hook: fires whenever the system foreground window changes. We use it
 // to re-assert our overlay's z-order the instant another app is activated,
@@ -56,6 +67,7 @@ const SWP_NOSIZE = 0x0001;
 const SWP_NOMOVE = 0x0002;
 const SWP_NOACTIVATE = 0x0010;
 const VK_LBUTTON = 0x01;
+const MONITOR_DEFAULTTONEAREST = 0x00000002;
 const EVENT_SYSTEM_FOREGROUND = 0x0003;
 const WINEVENT_OUTOFCONTEXT = 0x0000;
 const WINEVENT_SKIPOWNPROCESS = 0x0002;
@@ -143,6 +155,35 @@ function isLeftMouseDown() {
   }
 }
 
+// True when the active, non-IPWindow window covers its entire monitor. A
+// maximized normal window only covers the monitor work area (which excludes the
+// taskbar), so it is deliberately not treated as fullscreen.
+function hasFullscreenForeground(ownHwnd) {
+  try {
+    const foreground = toHandle(GetForegroundWindow());
+    if (!foreground || (ownHwnd && foreground === toHandle(ownHwnd))) return false;
+
+    const windowRect = rectOf(foreground);
+    const monitor = toHandle(MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST));
+    if (!windowRect || !monitor) return false;
+
+    const info = { cbSize: koffi.sizeof(MONITORINFO) };
+    if (!GetMonitorInfoW(monitor, info)) return false;
+    const monitorRect = info.rcMonitor;
+    if (!monitorRect) return false;
+
+    // Account for the few physical pixels of invisible resize border Windows
+    // may add around a borderless/fullscreen window.
+    const tolerance = 2;
+    return windowRect.left <= monitorRect.left + tolerance &&
+      windowRect.top <= monitorRect.top + tolerance &&
+      windowRect.right >= monitorRect.right - tolerance &&
+      windowRect.bottom >= monitorRect.bottom - tolerance;
+  } catch {
+    return false;
+  }
+}
+
 // ---- Foreground-change watch ----
 // Keep references alive so the registered callback isn't garbage-collected while
 // the OS still holds the hook.
@@ -194,6 +235,7 @@ module.exports = {
   refreshWidgetsButton,
   assertTopmost,
   isLeftMouseDown,
+  hasFullscreenForeground,
   startForegroundWatch,
   stopForegroundWatch,
 };
