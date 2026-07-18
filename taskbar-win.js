@@ -15,6 +15,7 @@ const koffi = require('koffi');
 const { execFile } = require('child_process');
 
 const user32 = koffi.load('user32.dll');
+const shell32 = koffi.load('shell32.dll');
 
 // ---- Win32 type / function bindings ----
 // HWNDs are passed as pointer-sized unsigned integers (uintptr_t); on x64 a
@@ -24,6 +25,10 @@ const RECT = koffi.struct('RECT', {
   top: 'long',
   right: 'long',
   bottom: 'long',
+});
+const POINT = koffi.struct('POINT', {
+  x: 'long',
+  y: 'long',
 });
 const MONITORINFO = koffi.struct('MONITORINFO', {
   cbSize: 'uint32',
@@ -39,14 +44,30 @@ const FindWindowExW = user32.func('FindWindowExW', 'uintptr_t', [
 const GetWindowRect = user32.func('GetWindowRect', 'bool', [
   'uintptr_t', koffi.out(koffi.pointer(RECT)),
 ]);
+const GetClientRect = user32.func('GetClientRect', 'bool', [
+  'uintptr_t', koffi.out(koffi.pointer(RECT)),
+]);
+const ClientToScreen = user32.func('ClientToScreen', 'bool', [
+  'uintptr_t', koffi.inout(koffi.pointer(POINT)),
+]);
 const SetWindowPos = user32.func('SetWindowPos', 'bool', [
   'uintptr_t', 'uintptr_t', 'int', 'int', 'int', 'int', 'uint',
 ]);
 const GetAsyncKeyState = user32.func('GetAsyncKeyState', 'short', ['int']);
 const GetForegroundWindow = user32.func('GetForegroundWindow', 'uintptr_t', []);
+const EnumWindows = user32.func('EnumWindows', 'bool', [
+  'void *', 'intptr_t',
+]);
+const IsWindowVisible = user32.func('IsWindowVisible', 'bool', ['uintptr_t']);
+const IsIconic = user32.func('IsIconic', 'bool', ['uintptr_t']);
 const MonitorFromWindow = user32.func('MonitorFromWindow', 'uintptr_t', ['uintptr_t', 'uint']);
 const GetMonitorInfoW = user32.func('GetMonitorInfoW', 'bool', [
   'uintptr_t', koffi.out(koffi.pointer(MONITORINFO)),
+]);
+// Windows exposes this notification state for fullscreen / presentation
+// activity. Window geometry alone is unreliable for many games.
+const SHQueryUserNotificationState = shell32.func('SHQueryUserNotificationState', 'long', [
+  koffi.out(koffi.pointer('int')),
 ]);
 
 // WinEvent hook: fires whenever the system foreground window changes. We use it
@@ -55,6 +76,9 @@ const GetMonitorInfoW = user32.func('GetMonitorInfoW', 'bool', [
 const WinEventProc = koffi.proto(
   'void __stdcall WinEventProc(void* hook, uint32 event, uintptr_t hwnd, ' +
     'int32 idObject, int32 idChild, uint32 idEventThread, uint32 dwmsEventTime)'
+);
+const EnumWindowsProc = koffi.proto(
+  'bool __stdcall EnumWindowsProc(uintptr_t hwnd, intptr_t lParam)'
 );
 const SetWinEventHook = user32.func('SetWinEventHook', 'void*', [
   'uint32', 'uint32', 'uintptr_t', koffi.pointer(WinEventProc), 'uint32', 'uint32', 'uint32',
@@ -71,6 +95,10 @@ const MONITOR_DEFAULTTONEAREST = 0x00000002;
 const EVENT_SYSTEM_FOREGROUND = 0x0003;
 const WINEVENT_OUTOFCONTEXT = 0x0000;
 const WINEVENT_SKIPOWNPROCESS = 0x0002;
+const S_OK = 0;
+const QUNS_BUSY = 2;
+const QUNS_RUNNING_D3D_FULL_SCREEN = 3;
+const QUNS_PRESENTATION_MODE = 4;
 
 function toHandle(v) {
   return typeof v === 'bigint' ? v : BigInt(v);
@@ -80,6 +108,93 @@ function rectOf(h) {
   const r = {};
   if (!GetWindowRect(h, r)) return null;
   return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+}
+
+// A fullscreen app's *content* can fill the monitor even when its outer
+// window keeps a small invisible resize border. Looking at both rectangles
+// prevents those F11 / video-player windows being mistaken for normal windows.
+function clientRectOf(h) {
+  const r = {};
+  if (!GetClientRect(h, r)) return null;
+  const topLeft = { x: r.left, y: r.top };
+  const bottomRight = { x: r.right, y: r.bottom };
+  if (!ClientToScreen(h, topLeft) || !ClientToScreen(h, bottomRight)) return null;
+  return {
+    left: topLeft.x,
+    top: topLeft.y,
+    right: bottomRight.x,
+    bottom: bottomRight.y,
+  };
+}
+
+function coversMonitor(rect, monitorRect) {
+  if (!rect || !monitorRect) return false;
+  // Account for the few physical pixels of invisible resize border Windows
+  // may add around a borderless/fullscreen window.
+  const tolerance = 8;
+  return rect.left <= monitorRect.left + tolerance &&
+    rect.top <= monitorRect.top + tolerance &&
+    rect.right >= monitorRect.right - tolerance &&
+    rect.bottom >= monitorRect.bottom - tolerance;
+}
+
+function isFullscreenOrPresentationActive() {
+  try {
+    const state = [0];
+    if (SHQueryUserNotificationState(state) !== S_OK) return false;
+    // Windows Fullscreen Optimizations commonly reports games as QUNS_BUSY
+    // rather than the narrower QUNS_RUNNING_D3D_FULL_SCREEN. Treat the
+    // notification-suppression presentation state the same way: the panel
+    // should not remain over an uninterrupted full-screen experience.
+    return state[0] === QUNS_BUSY ||
+      state[0] === QUNS_RUNNING_D3D_FULL_SCREEN ||
+      state[0] === QUNS_PRESENTATION_MODE;
+  } catch {
+    return false;
+  }
+}
+
+function isFullscreenWindow(hwnd) {
+  const windowRect = rectOf(hwnd);
+  const clientRect = clientRectOf(hwnd);
+  const monitor = toHandle(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+  if (!windowRect || !monitor) return false;
+
+  const info = { cbSize: koffi.sizeof(MONITORINFO) };
+  if (!GetMonitorInfoW(monitor, info) || !info.rcMonitor) return false;
+  return coversMonitor(windowRect, info.rcMonitor) || coversMonitor(clientRect, info.rcMonitor);
+}
+
+// Some DX12 and borderless games do not report their rendering window as the
+// foreground HWND. Look for another visible, non-minimized top-level window
+// that fills its monitor as a final fallback. This intentionally excludes our
+// own non-activating overlay via `ownHwnd`.
+function hasVisibleFullscreenWindow(ownHwnd) {
+  let callback = null;
+  let fullscreenFound = false;
+  try {
+    callback = koffi.register((hwnd) => {
+      try {
+        const candidate = toHandle(hwnd);
+        if (!candidate || (ownHwnd && candidate === toHandle(ownHwnd)) ||
+          !IsWindowVisible(candidate) || IsIconic(candidate)) {
+          return true;
+        }
+        if (isFullscreenWindow(candidate)) {
+          fullscreenFound = true;
+          return false; // stop enumerating once a match is found
+        }
+      } catch {}
+      return true;
+    }, koffi.pointer(EnumWindowsProc));
+    EnumWindows(callback, 0);
+  } catch {}
+  finally {
+    try {
+      if (callback) koffi.unregister(callback);
+    } catch {}
+  }
+  return fullscreenFound;
 }
 
 function findTaskbar() {
@@ -160,25 +275,20 @@ function isLeftMouseDown() {
 // taskbar), so it is deliberately not treated as fullscreen.
 function hasFullscreenForeground(ownHwnd) {
   try {
+    // Exclusive Direct3D games can use a proxy or otherwise non-fullscreen
+    // top-level HWND, which makes their bounds impossible to trust. Ask the
+    // shell first; then use geometry as the fallback for browser F11 and
+    // borderless fullscreen windows.
+    if (isFullscreenOrPresentationActive()) return true;
+
     const foreground = toHandle(GetForegroundWindow());
-    if (!foreground || (ownHwnd && foreground === toHandle(ownHwnd))) return false;
+    if (!foreground) return hasVisibleFullscreenWindow(ownHwnd);
+    if (ownHwnd && foreground === toHandle(ownHwnd)) {
+      return hasVisibleFullscreenWindow(ownHwnd);
+    }
 
-    const windowRect = rectOf(foreground);
-    const monitor = toHandle(MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST));
-    if (!windowRect || !monitor) return false;
-
-    const info = { cbSize: koffi.sizeof(MONITORINFO) };
-    if (!GetMonitorInfoW(monitor, info)) return false;
-    const monitorRect = info.rcMonitor;
-    if (!monitorRect) return false;
-
-    // Account for the few physical pixels of invisible resize border Windows
-    // may add around a borderless/fullscreen window.
-    const tolerance = 2;
-    return windowRect.left <= monitorRect.left + tolerance &&
-      windowRect.top <= monitorRect.top + tolerance &&
-      windowRect.right >= monitorRect.right - tolerance &&
-      windowRect.bottom >= monitorRect.bottom - tolerance;
+    if (isFullscreenWindow(foreground)) return true;
+    return hasVisibleFullscreenWindow(ownHwnd);
   } catch {
     return false;
   }
