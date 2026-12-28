@@ -83,22 +83,19 @@ async function checkFallback() {
     }
   }
   const net = {
-    request() {
+    request({ url }) {
       const request = new EventEmitter();
       request.end = () => {
-        requests++;
+        const addressQuery = url === 'https://api.ipify.org?format=json';
+        if (addressQuery) requests++;
+        const ip = '192.0.2.' + requests;
+        if (!addressQuery) assert.equal(new URL(url).pathname, '/' + ip);
         setImmediate(() => {
           const response = Object.assign(new EventEmitter(), { statusCode: 200 });
           request.emit('response', response);
           response.emit(
             'data',
-            Buffer.from(
-              JSON.stringify({
-                success: true,
-                ip: '192.0.2.' + requests,
-                city: '上海',
-              })
-            )
+            Buffer.from(JSON.stringify(addressQuery ? { ip } : { success: true, ip, city: '上海' }))
           );
           response.emit('end');
         });
@@ -137,6 +134,7 @@ async function checkFallback() {
     throw Error('Renderer did not receive ' + expected);
   }
   await waitForIp('192.0.2.1');
+  assert.equal(await run("document.getElementById('loc').textContent"), '上海');
   assert.equal(
     await run("getComputedStyle(document.getElementById('drag-handle')).webkitAppRegion"),
     'drag'

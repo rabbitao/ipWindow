@@ -1,9 +1,9 @@
 # IPWindow
 
-一个跨平台桌面悬浮窗小工具，在屏幕上显示当前公网 **IP 地址** 和 **IP 归属地**。
+一个跨平台桌面悬浮窗小工具，在屏幕上显示当前公网 **IPv4 地址** 和 **IP 归属地**。
 支持 **Windows (x64)** 和 **macOS（Intel x64 + Apple Silicon arm64）**。
 
-A cross-platform desktop widget that shows your current public **IP address** and
+A cross-platform desktop widget that shows your current public **IPv4 address** and
 its **geolocation**. Runs on **Windows (x64)** and **macOS (Intel x64 + Apple Silicon arm64)**.
 
 ---
@@ -20,11 +20,13 @@ its **geolocation**. Runs on **Windows (x64)** and **macOS (Intel x64 + Apple Si
 
 应用启动时立即查询，此后每 5 分钟刷新。每 3 秒检查网卡地址及查询目标对应的系统代理。检测到变化后取消旧查询，等待 1.5 秒再查，避免显示旧网络的结果。代理内部切换线路时若地址和代理规则均未改变，可手动刷新。
 
-所有窗口共享当前查询状态。查询失败时清除旧 IP、位置和运营商，显示错误。10 秒无结果则超时。收到限流响应后，当前网络的刷新会按服务返回的时间暂停。语言跟随系统，支持中文和英文。
+所有窗口只显示公网 IPv4。无法获取 IPv4 时会清除旧数据并显示错误，不会改为显示 IPv6。地址和归属地查询共用 10 秒超时。若仅归属地查询失败或被限流，仍会显示本次获取的 IPv4，清空运营商并提示“未知位置”。语言跟随系统，支持中文和英文。
 
 ### 数据源与隐私
 
-查询使用 Electron 网络栈，遵循系统代理，访问 [IPWhois 免费 HTTPS 接口](https://ipwhois.io/documentation)。无需密钥。服务会看到该次请求的公网出口地址。若使用代理分流，请确认 `ipwho.is` 的出站规则。显示结果只代表该请求所走的出口。
+应用通过 Electron 网络栈和系统代理访问 [ipify 的 IPv4 专用接口](https://www.ipify.org/)，再将查到的公网 IPv4 提交给 [IPWhois](https://ipwhois.io/documentation) 查询该地址的归属地和运营商。两步都使用 HTTPS，无需密钥。
+
+若使用代理分流，显示的 IPv4 取决于 `api.ipify.org` 的出站规则。建议让 `api.ipify.org` 和 `ipwho.is` 走同一个出口，避免向位置服务同时披露两个出口地址。
 
 应用不会把网卡地址、代理设置或 IP 查询历史写入配置文件。外部服务不可用时显示失败，不回退到明文 HTTP。
 

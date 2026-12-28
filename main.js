@@ -14,7 +14,7 @@ const {
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
-const { isIP } = require('node:net');
+const { isIPv4 } = require('node:net');
 
 // ---------- Config persistence ----------
 const CONFIG_PATH = path.join(app.getPath('userData'), 'config.json');
@@ -111,6 +111,7 @@ const STRINGS = {
     updatePrefix: '更新 ',
     queryFailed: '查询失败',
     networkError: '网络错误',
+    noIPv4: '未获取到公网 IPv4',
     timeout: '查询超时',
     invalidData: '返回数据无效',
     serviceError: '查询服务不可用',
@@ -135,6 +136,7 @@ const STRINGS = {
     updatePrefix: 'Updated ',
     queryFailed: 'Lookup failed',
     networkError: 'Network error',
+    noIPv4: 'Public IPv4 unavailable',
     timeout: 'Lookup timed out',
     invalidData: 'Invalid response',
     serviceError: 'Service unavailable',
@@ -171,38 +173,39 @@ let taskbarHiddenForFullscreen = false;
 
 // ---------- IP lookup ----------
 const MAX_RESPONSE_BYTES = 64 * 1024;
-let retryAt = 0;
+// api.ipify.org is IPv4-only. Keep both requests on Chromium's system proxy.
+const IPV4_URL = 'https://api.ipify.org?format=json';
+const retryAt = { address: 0, location: 0 };
 
-function lookupUrl() {
-  return 'https://ipwho.is/?fields=success,ip,country,region,city,connection.isp&lang=' + t.apiLang;
+function locationUrl(ip) {
+  return `https://ipwho.is/${ip}?fields=success,ip,country,region,city,connection.isp&lang=${t.apiLang}`;
 }
 
-function parseIpInfo(data) {
-  if (data?.success === false) throw new Error(t.serviceError);
-  if (data?.success !== true || typeof data.ip !== 'string' || !isIP(data.ip)) {
-    throw new Error(t.invalidData);
-  }
+function parseLocation(ip, data) {
+  // A proxy can route these two hosts differently. Never mix two exits.
+  if (data?.success !== true || data.ip !== ip) throw new Error(t.invalidData);
   const location = [data.country, data.region, data.city];
   const isp = data.connection?.isp;
   if ([...location, isp].some(value => value != null && typeof value !== 'string')) {
     throw new Error(t.invalidData);
   }
-  return { ip: data.ip, location: [...new Set(location.filter(Boolean))].join(' '), isp: isp || '' };
+  return { ip, location: [...new Set(location.filter(Boolean))].join(' '), isp: isp || '' };
 }
 
-function recordRateLimit({ statusCode, headers = {} }) {
+function recordRateLimit(service, { statusCode, headers = {} }) {
   // Electron exposes header values as arrays. Honor both Retry-After formats.
   const header = key => Array.isArray(headers[key]) ? headers[key][0] : headers[key];
   if (statusCode !== 429 && header('x-rl') !== '0') return;
   const retry = header('retry-after') ?? header('x-ttl');
   const now = Date.now();
   const deadline = /^\d+$/.test(retry) ? now + Number(retry) * 1000 : Date.parse(retry);
-  retryAt = Number.isFinite(deadline) && deadline > now ? deadline : now + 60000;
+  retryAt[service] = Number.isFinite(deadline) && deadline > now ? deadline : now + 60000;
 }
 
-function fetchIpInfo(request) {
+function fetchJson(request, url, service) {
   return new Promise((resolve, reject) => {
-    const req = net.request({ url: lookupUrl(), useSessionCookies: false, redirect: 'error' });
+    const req = net.request({ url, useSessionCookies: false, redirect: 'error' });
+    const networkError = service === 'address' ? `IPv4 ${t.networkError}` : t.networkError;
     const chunks = [];
     let size = 0;
     let settled = false;
@@ -210,20 +213,18 @@ function fetchIpInfo(request) {
     const fail = (message, abort = false) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
       reject(new Error(message));
       if (abort) {
         try { req.abort(); } catch {}
       }
     };
-    const timer = setTimeout(() => fail(t.timeout, true), 10000);
-    request.cancel = () => fail(t.networkError, true);
+    request.cancel = (message = networkError) => fail(message, true);
 
     req.on('response', res => {
-      res.on('error', () => fail(t.networkError));
-      res.on('aborted', () => fail(t.networkError));
+      res.on('error', () => fail(networkError));
+      res.on('aborted', () => fail(networkError));
       if (settled) return;
-      recordRateLimit(res);
+      recordRateLimit(service, res);
       if (res.statusCode === 429) return fail(t.rateLimited, true);
       if (res.statusCode !== 200) return fail(t.serviceError, true);
 
@@ -236,21 +237,43 @@ function fetchIpInfo(request) {
       res.on('end', () => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
         try {
-          resolve(parseIpInfo(JSON.parse(Buffer.concat(chunks).toString('utf8'))));
-        } catch (error) {
-          reject(error instanceof SyntaxError ? new Error(t.invalidData) : error);
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        } catch {
+          reject(new Error(t.invalidData));
         }
       });
     });
-    req.on('error', () => fail(t.networkError));
+    req.on('error', () => fail(networkError));
     try {
       req.end();
     } catch {
-      fail(t.networkError, true);
+      fail(networkError, true);
     }
   });
+}
+
+async function fetchIpInfo(request) {
+  // The two steps share one timeout, cancellation and network generation.
+  const timer = setTimeout(() => request.cancel?.(t.timeout), 10000);
+  try {
+    const address = await fetchJson(request, IPV4_URL, 'address');
+    if (request !== refreshInFlight) return;
+    const ip = address?.ip;
+    if (typeof ip !== 'string' || !isIPv4(ip)) throw new Error(t.noIPv4);
+
+    const addressOnly = { ip, location: '', isp: '' };
+    if (Date.now() < retryAt.location) return addressOnly;
+    try {
+      const details = await fetchJson(request, locationUrl(ip), 'location');
+      return parseLocation(ip, details);
+    } catch {
+      // A valid IPv4 remains useful if geolocation is unavailable.
+      return addressOnly;
+    }
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // Replaying the current state keeps a late-loading or reopened view in sync.
@@ -277,7 +300,7 @@ function cancelLookup() {
 function refreshAndSend() {
   if (quitting || netChangeDebounce) return;
   if (refreshInFlight) return refreshInFlight.promise;
-  if (Date.now() < retryAt) {
+  if (Date.now() < retryAt.address) {
     publishLookup('ip:error', { message: t.rateLimited, time: Date.now() });
     return;
   }
@@ -327,7 +350,7 @@ function netInterfaceSig() {
 async function computeNetSig() {
   let proxy = '';
   try {
-    proxy = await session.defaultSession.resolveProxy(lookupUrl());
+    proxy = await session.defaultSession.resolveProxy(IPV4_URL);
   } catch {}
   return netInterfaceSig() + '##' + proxy;
 }
@@ -341,7 +364,7 @@ function onNetSig(sig) {
   if (sig === lastNetSig) return;
   lastNetSig = sig;
   // Quotas apply to the previous exit IP. A different network gets a fresh lookup.
-  retryAt = 0;
+  retryAt.address = retryAt.location = 0;
   // Invalidate immediately, even if the old response arrives during debounce.
   cancelLookup();
   publishLookup('ip:loading');

@@ -232,7 +232,7 @@ async function boot({
     await settle();
   };
   s.reply = async (
-    payload = fixture,
+    payload,
     code = 200,
     split = false,
     headers = {},
@@ -247,6 +247,11 @@ async function boot({
     res.emit('end');
     await settle();
   };
+  s.lookup = async (details = fixture, split = false) => {
+    await s.reply({ ip: details.ip });
+    assert.equal(new URL(s.requests.at(-1).options.url).pathname, '/' + details.ip);
+    await s.reply(details, 200, split);
+  };
   s.widget = s.windows.find((w) => w.file === 'taskbar.html');
   s.pop = s.windows.find((w) => w.file === 'popover.html');
   return s;
@@ -254,9 +259,87 @@ async function boot({
 
 test('正常查询会同时更新任务栏和详情卡', async () => {
   const s = await boot();
-  await s.reply();
+  await s.lookup();
   assert.equal(s.widget.dom.ip.textContent, fixture.ip);
   assert.equal(s.pop.dom.isp.textContent, fixture.connection.isp);
+});
+
+test('只显示 IPv4，IPv6 或映射地址不能进入各平台界面', async () => {
+  for (const options of [{}, { build: 19045 }, { platform: 'darwin', config: '{"menubarField":"ip"}' }]) {
+    const s = await boot(options);
+    await s.lookup();
+    for (const ip of ['2001:db8::1', '::ffff:192.0.2.1']) {
+      s.emit('ip:refresh');
+      const count = s.requests.length;
+      await s.reply({ ip });
+      assert.equal(s.requests.length, count);
+      for (const w of s.windows) {
+        assert.equal(w.dom.ip.textContent, '查询失败');
+        assert.match(w.dom.loc.textContent, /IPv4/);
+      }
+      if (options.platform === 'darwin') {
+        assert.equal(s.tray.title.trim(), '查询失败');
+        s.tray.emit('right-click');
+        assert.ok(s.tray.menu.some((item) => item.label?.includes('IPv4')));
+        assert.ok(!s.tray.menu.some((item) => item.label?.includes(ip)));
+      }
+    }
+  }
+});
+
+test('位置服务返回错误地址或无效数据时保留 IPv4，清除旧位置和运营商', async () => {
+  const s = await boot();
+  await s.lookup();
+  for (const details of [
+    { ...fixture, ip: '2001:db8::1' },
+    { ...fixture, ip: '192.0.2.17' },
+    { ...fixture, city: {} },
+    { success: false },
+    'bad JSON',
+  ]) {
+    s.emit('ip:refresh');
+    await s.reply({ ip: fixture.ip });
+    await s.reply(details);
+    assert.equal(s.widget.dom.ip.textContent, fixture.ip);
+    assert.equal(s.widget.dom.loc.textContent, '未知位置');
+    assert.equal(s.pop.dom.isp.textContent, '');
+  }
+});
+
+test('归属地限流不会阻止下次查询最新 IPv4', async () => {
+  const s = await boot();
+  await s.reply({ ip: fixture.ip });
+  await s.reply('', 429, false, { 'retry-after': ['600'] });
+  assert.equal(s.widget.dom.ip.textContent, fixture.ip);
+  s.emit('ip:refresh');
+  await s.reply({ ip: '198.51.100.7' });
+  assert.equal(s.requests.length, 3);
+  assert.equal(s.widget.dom.ip.textContent, '198.51.100.7');
+  assert.equal(s.widget.dom.loc.textContent, '未知位置');
+});
+
+test('定位过程中切网会终止定位，旧位置不能覆盖新出口', async () => {
+  const s = await boot();
+  await s.reply({ ip: fixture.ip });
+  const old = s.requests.at(-1);
+  s.changeNetwork();
+  assert.equal(old.aborted, true);
+  await s.fire(1500);
+  await s.lookup({ ...fixture, ip: '198.51.100.7', city: '北京' });
+  await s.reply(fixture, 200, false, {}, old);
+  assert.equal(s.pop.dom.ip.textContent, '198.51.100.7');
+  assert.equal(s.pop.dom.loc.textContent, '北京');
+});
+
+test('两个查询步骤共用十秒超时，定位超时也能看到已确认的地址', async () => {
+  const s = await boot();
+  const timer = [...s.timers].find(([, t]) => t.ms === 10000)[0];
+  await s.reply({ ip: fixture.ip });
+  assert.ok(s.timers.has(timer));
+  await s.fire(10000);
+  assert.equal(s.requests[1].aborted, true);
+  assert.equal(s.widget.dom.ip.textContent, fixture.ip);
+  assert.equal(s.widget.dom.loc.textContent, '未知位置');
 });
 
 test('同一网络连续点击时复用一个请求', async () => {
@@ -276,18 +359,20 @@ test('请求超时后允许再次刷新', async () => {
 
 test('定时到达五分钟时再次刷新', async () => {
   const s = await boot();
-  await s.reply();
+  await s.lookup();
   await s.fire(300000);
-  assert.equal(s.requests.length, 2);
+  assert.equal(s.requests.length, 3);
+  assert.equal(s.requests[2].options.url, s.requests[0].options.url);
 });
 
 test('没有在途查询时网络变化触发防抖刷新', async () => {
   const s = await boot();
-  await s.reply();
+  await s.lookup();
   s.changeNetwork();
-  assert.equal(s.requests.length, 1);
-  await s.fire(1500);
   assert.equal(s.requests.length, 2);
+  await s.fire(1500);
+  assert.equal(s.requests.length, 3);
+  assert.equal(s.requests[2].options.url, s.requests[0].options.url);
 });
 
 test('任务栏向右拖动后记住右侧停靠并避开托盘', async () => {
@@ -311,7 +396,7 @@ test('Windows 浮窗收到 moved 事件后持久化坐标', async () => {
 
 test('macOS 菜单栏可切换为 IP 并保存字段', async () => {
   const s = await boot({ platform: 'darwin' });
-  await s.reply();
+  await s.lookup();
   s.tray.emit('right-click');
   s.tray.menu.find((item) => item.label?.endsWith(' IP')).click();
   assert.equal(s.tray.title.trim(), fixture.ip);
@@ -328,13 +413,14 @@ test('旧请求跨越网络切换时应补查新网络', async () => {
   const s = await boot();
   s.changeNetwork();
   await s.fire(1500);
-  await s.reply();
-  assert.ok(s.requests.length >= 2);
+  await s.lookup();
+  assert.equal(s.requests.length, 3);
+  assert.equal(s.widget.dom.ip.textContent, fixture.ip);
 });
 
 test('刷新失败后悬停详情卡不能将旧 IP 标绿', async () => {
   const s = await boot();
-  await s.reply();
+  await s.lookup();
   s.emit('ip:refresh');
   await s.error();
   s.emit('popover:enter');
@@ -343,7 +429,7 @@ test('刷新失败后悬停详情卡不能将旧 IP 标绿', async () => {
 
 test('浮窗失败时不应把上次 ISP 和本次错误混排', async () => {
   const s = await boot({ build: 19045 });
-  await s.reply();
+  await s.lookup();
   s.emit('ip:refresh');
   await s.error();
   assert.notEqual(s.windows[0].dom.isp.textContent, fixture.connection.isp);
@@ -371,7 +457,7 @@ test('退出全屏时如果任务栏暂时不可用，恢复后应显示窗口',
 
 test('中文字符跨响应块时仍应完整显示', async () => {
   const s = await boot();
-  await s.reply(fixture, 200, true);
+  await s.lookup(fixture, true);
   assert.equal(s.widget.dom.loc.textContent, fixture.city);
 });
 
@@ -410,33 +496,37 @@ test('连续切网时合并中间状态，迟到的旧响应不能覆盖新出�
   assert.equal(old.aborted, true);
   await s.fire(1500);
   assert.equal(s.requests.length, 2);
-  await s.reply({ ...fixture, ip: '2001:db8::1' });
-  await s.reply(fixture, 200, false, {}, old);
-  assert.equal(s.widget.dom.ip.textContent, '2001:db8::1');
-  assert.equal(s.pop.dom.ip.textContent, '2001:db8::1');
+  await s.lookup({ ...fixture, ip: '198.51.100.7' });
+  await s.reply({ ip: fixture.ip }, 200, false, {}, old);
+  assert.equal(s.widget.dom.ip.textContent, '198.51.100.7');
+  assert.equal(s.pop.dom.ip.textContent, '198.51.100.7');
 });
 
 test('刷新中悬停清空旧数据，恢复后各窗口一致', async () => {
   const s = await boot();
-  await s.reply();
+  await s.lookup();
   s.emit('ip:refresh');
   s.emit('popover:enter');
   assert.equal(s.pop.dom.ip.textContent, '获取中…');
   assert.equal(s.pop.dom.isp.textContent, '');
   await s.error();
   s.emit('ip:refresh');
-  await s.reply();
+  await s.lookup();
   assert.equal(s.pop.dom.ip.textContent, s.widget.dom.ip.textContent);
   assert.equal(s.widget.dom['status-dot'].className, 'dot ok');
 });
 
-test('英文按钮、代理探测与 HTTPS 查询使用同一语言和目标', async () => {
+test('代理检测跟随 IPv4 专用接口，英文定位请求指定同一地址', async () => {
   const s = await boot({ locale: 'en-US' });
   const { url, redirect } = s.requests[0].options;
-  assert.equal(new URL(url).origin, 'https://ipwho.is');
-  assert.equal(new URL(url).searchParams.get('lang'), 'en');
+  assert.equal(url, 'https://api.ipify.org?format=json');
   assert.equal(redirect, 'error');
   assert.equal(s.proxyUrl, url);
+  await s.lookup();
+  const geo = new URL(s.requests[1].options.url);
+  assert.equal(geo.origin, 'https://ipwho.is');
+  assert.equal(geo.searchParams.get('lang'), 'en');
+  assert.equal(s.requests[1].options.redirect, 'error');
   assert.equal(s.widget.dom.refresh.title, 'Refresh Now');
 });
 
@@ -453,7 +543,7 @@ test('响应损坏、字段类型异常和超大响应均不得标绿', async ()
   for (const payload of [
     '{',
     null,
-    { ...fixture, city: {} },
+    { ip: [fixture.ip] },
     { success: false },
     { ...fixture, city: 'x'.repeat(65536) },
   ]) {
@@ -465,7 +555,7 @@ test('响应损坏、字段类型异常和超大响应均不得标绿', async ()
 
 test('macOS 未授权通知时可从菜单查看最新结果和失败原因', async () => {
   const s = await boot({ platform: 'darwin' });
-  await s.reply();
+  await s.lookup();
   s.tray.emit('click');
   assert.ok(s.tray.menu.some((item) => item.label?.includes(fixture.ip)));
   s.emit('ip:refresh');
