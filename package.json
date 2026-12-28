@@ -1,10 +1,12 @@
 {
   "name": "ip-window",
-  "version": "1.1.6",
+  "version": "1.1.7",
   "description": "A draggable floating widget showing current IP address and location",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
+    "test": "node --test tests/regression.test.cjs",
+    "test:windows": "electron tests/windows-smoke.cjs",
     "icons": "electron render-png.js",
     "dist:win": "electron-builder --win --x64",
     "dist:mac": "electron-builder --mac --x64 --arm64",

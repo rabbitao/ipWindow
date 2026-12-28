@@ -27,11 +27,27 @@ body {
   flex-direction: column;
   justify-content: center;
   gap: 4px;
-  /* The whole card is the drag handle. */
-  -webkit-app-region: drag;
   backdrop-filter: blur(6px);
   border: 1px solid rgba(255, 255, 255, 0.08);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+}
+
+/* Keep the text area clickable for the card's double-click shortcut. */
+#card:has(#drag-handle) {
+  padding-left: 20px;
+}
+#drag-handle {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 18px;
+  -webkit-app-region: drag;
+  cursor: grab;
+}
+#drag-handle::after {
+  content: "";
+  position: absolute;
+  inset: calc(50% - 7px) 6px;
+  background: radial-gradient(circle, #9298a5 1px, transparent 1.3px) 0 0 / 3px 5px;
 }
 
 #row-ip,

@@ -14,6 +14,7 @@ const {
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
+const { isIP } = require('node:net');
 
 // ---------- Config persistence ----------
 const CONFIG_PATH = path.join(app.getPath('userData'), 'config.json');
@@ -21,8 +22,17 @@ const CONFIG_PATH = path.join(app.getPath('userData'), 'config.json');
 function loadConfig() {
   try {
     // Strip a leading BOM if present so JSON.parse doesn't choke.
-    const raw = fs.readFileSync(CONFIG_PATH, 'utf8').replace(/^﻿/, '');
-    return JSON.parse(raw);
+    const raw = fs.readFileSync(CONFIG_PATH, 'utf8').replace(/^\uFEFF/, '');
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return {};
+    const result = {};
+    if (['left', 'right'].includes(data.taskbarSide)) result.taskbarSide = data.taskbarSide;
+    if (['ip', 'loc', 'isp'].includes(data.menubarField)) result.menubarField = data.menubarField;
+    const { x, y } = data.bounds || {};
+    if ([x, y].every(v => Number.isInteger(v) && Math.abs(v) < 0x40000000)) {
+      result.bounds = { x, y };
+    }
+    return result;
   } catch {
     return {};
   }
@@ -36,7 +46,7 @@ function saveConfig(cfg) {
   }
 }
 
-let config = loadConfig();
+const config = loadConfig();
 
 const WIN_WIDTH = 260;
 const WIN_HEIGHT = 74;
@@ -46,8 +56,9 @@ const POPOVER_HEIGHT = 84;
 const TASKBAR_WIDGET_WIDTH = 210; // initial width before the renderer reports its content size
 const TASKBAR_MIN_WIDTH = 110; // never shrink below this (keeps "Loading…" / short text readable)
 const TASKBAR_MAX_WIDTH = 320; // beyond this the location text ellipsizes instead of growing
-const TASKBAR_LEFT_MARGIN = 6; // gap from the taskbar's left edge when no weather button
-const TASKBAR_GAP = 8; // gap from the weather button / system tray
+const TASKBAR_LEFT_MARGIN = 6;
+const TASKBAR_GAP = 8; // padding around native taskbar controls
+const FALLBACK_TRAY_WIDTH = 350; // reserve when both Win32 and UI Automation miss the tray
 const ICON_PATH = path.join(__dirname, 'assets', 'icon.png');
 const MAC_TRAY_ICON_PATH = path.join(__dirname, 'assets', 'trayTemplate.png');
 
@@ -67,7 +78,15 @@ function detectMode() {
 let mode = detectMode();
 
 // taskbar-win.js pulls in a native FFI dependency, so only load it on Windows.
-const taskbarWin = mode === 'taskbar' ? require('./taskbar-win') : null;
+let taskbarWin = null;
+if (mode === 'taskbar') {
+  try {
+    taskbarWin = require('./taskbar-win');
+  } catch (error) {
+    console.error('[main] native taskbar support unavailable', error);
+    mode = 'floating';
+  }
+}
 
 // ---------- i18n ----------
 // Detect the OS UI language. Chinese locales use Chinese; everything else
@@ -87,10 +106,15 @@ const STRINGS = {
     labelLoc: '位置',
     labelIsp: '运营商',
     closeTitle: '退出',
+    dragTitle: '拖动窗口',
     unknownLoc: '未知位置',
     updatePrefix: '更新 ',
     queryFailed: '查询失败',
     networkError: '网络错误',
+    timeout: '查询超时',
+    invalidData: '返回数据无效',
+    serviceError: '查询服务不可用',
+    rateLimited: '请求受限，请稍后重试',
   },
   en: {
     apiLang: 'en',
@@ -106,10 +130,15 @@ const STRINGS = {
     labelLoc: 'Location',
     labelIsp: 'ISP',
     closeTitle: 'Quit',
+    dragTitle: 'Drag window',
     unknownLoc: 'Unknown location',
     updatePrefix: 'Updated ',
     queryFailed: 'Lookup failed',
     networkError: 'Network error',
+    timeout: 'Lookup timed out',
+    invalidData: 'Invalid response',
+    serviceError: 'Service unavailable',
+    rateLimited: 'Rate limited, please try again later',
   },
 };
 
@@ -120,16 +149,18 @@ let popover = null; // hover detail popover (Windows taskbar mode)
 let tray = null;
 let refreshTimer = null;
 let popoverHideTimer = null;
-let lastInfo = null; // most recent successful lookup
+let lookupState = { channel: 'ip:loading' };
 let detailNotification = null;
 let detailNotificationTimer = null;
-let refreshInFlight = null; // shared by every manual, scheduled, and network-triggered refresh
+let refreshInFlight = null; // identity of the only request allowed to publish results
+let quitting = false;
 
 // ---------- Taskbar overlay state (Windows 11) ----------
 let taskbarHwnd = null; // BigInt HWND of our overlay window
 let taskbarTimer = null; // periodic reposition / z-order assert
 let fullscreenTimer = null; // quick fullscreen polling (same app can enter F11 without a focus event)
 let taskbarTick = 0;
+let missedLayouts = 0;
 let reassertTimer = null; // delayed z-order re-assert after a foreground change
 let dragTimer = null; // active while the user drags the widget
 let dragSafetyTimer = null; // hard stop so a missed mouse-up can't wedge the drag
@@ -139,95 +170,132 @@ let taskbarWidgetWidth = TASKBAR_WIDGET_WIDTH; // current width (DIP), driven by
 let taskbarHiddenForFullscreen = false;
 
 // ---------- IP lookup ----------
-// ip-api.com (free, no key). Returns the public IP of the requester + geo info.
-// Chinese localization via lang=zh-CN.
-function fetchIpInfo() {
+const MAX_RESPONSE_BYTES = 64 * 1024;
+let retryAt = 0;
+
+function lookupUrl() {
+  return 'https://ipwho.is/?fields=success,ip,country,region,city,connection.isp&lang=' + t.apiLang;
+}
+
+function parseIpInfo(data) {
+  if (data?.success === false) throw new Error(t.serviceError);
+  if (data?.success !== true || typeof data.ip !== 'string' || !isIP(data.ip)) {
+    throw new Error(t.invalidData);
+  }
+  const location = [data.country, data.region, data.city];
+  const isp = data.connection?.isp;
+  if ([...location, isp].some(value => value != null && typeof value !== 'string')) {
+    throw new Error(t.invalidData);
+  }
+  return { ip: data.ip, location: [...new Set(location.filter(Boolean))].join(' '), isp: isp || '' };
+}
+
+function recordRateLimit({ statusCode, headers = {} }) {
+  // Electron exposes header values as arrays. Honor both Retry-After formats.
+  const header = key => Array.isArray(headers[key]) ? headers[key][0] : headers[key];
+  if (statusCode !== 429 && header('x-rl') !== '0') return;
+  const retry = header('retry-after') ?? header('x-ttl');
+  const now = Date.now();
+  const deadline = /^\d+$/.test(retry) ? now + Number(retry) * 1000 : Date.parse(retry);
+  retryAt = Number.isFinite(deadline) && deadline > now ? deadline : now + 60000;
+}
+
+function fetchIpInfo(request) {
   return new Promise((resolve, reject) => {
-    const url =
-      'http://ip-api.com/json/?fields=status,message,country,regionName,city,query,isp&lang=' +
-      t.apiLang;
-    // Electron's net module goes through Chromium's network stack, so it
-    // honors the system proxy settings — the lookup reflects the proxy exit IP.
-    const req = net.request({ url, useSessionCookies: false });
-    let data = '';
+    const req = net.request({ url: lookupUrl(), useSessionCookies: false, redirect: 'error' });
+    const chunks = [];
+    let size = 0;
     let settled = false;
-    const fail = (e) => {
+
+    const fail = (message, abort = false) => {
       if (settled) return;
       settled = true;
-      reject(e);
+      clearTimeout(timer);
+      reject(new Error(message));
+      if (abort) {
+        try { req.abort(); } catch {}
+      }
     };
+    const timer = setTimeout(() => fail(t.timeout, true), 10000);
+    request.cancel = () => fail(t.networkError, true);
 
-    const timer = setTimeout(() => {
-      try {
-        req.abort();
-      } catch {}
-      fail(new Error('timeout'));
-    }, 10000);
+    req.on('response', res => {
+      res.on('error', () => fail(t.networkError));
+      res.on('aborted', () => fail(t.networkError));
+      if (settled) return;
+      recordRateLimit(res);
+      if (res.statusCode === 429) return fail(t.rateLimited, true);
+      if (res.statusCode !== 200) return fail(t.serviceError, true);
 
-    req.on('response', (res) => {
-      res.on('data', (chunk) => (data += chunk));
+      res.on('data', chunk => {
+        if (settled) return;
+        size += chunk.length;
+        if (size > MAX_RESPONSE_BYTES) return fail(t.invalidData, true);
+        chunks.push(chunk);
+      });
       res.on('end', () => {
-        clearTimeout(timer);
         if (settled) return;
         settled = true;
+        clearTimeout(timer);
         try {
-          const json = JSON.parse(data);
-          if (json.status === 'success') {
-            resolve({
-              ip: json.query,
-              location: [json.country, json.regionName, json.city]
-                .filter(Boolean)
-                .join(' '),
-              isp: json.isp || '',
-            });
-          } else {
-            reject(new Error(json.message || 'lookup failed'));
-          }
-        } catch (e) {
-          reject(e);
+          resolve(parseIpInfo(JSON.parse(Buffer.concat(chunks).toString('utf8'))));
+        } catch (error) {
+          reject(error instanceof SyntaxError ? new Error(t.invalidData) : error);
         }
       });
-      res.on('error', (e) => {
-        clearTimeout(timer);
-        fail(e);
-      });
     });
-    req.on('error', (e) => {
-      clearTimeout(timer);
-      fail(e);
-    });
-    req.end();
+    req.on('error', () => fail(t.networkError));
+    try {
+      req.end();
+    } catch {
+      fail(t.networkError, true);
+    }
   });
 }
 
-// Send a message to every live renderer (primary window + popover).
-function broadcast(channel, payload) {
-  for (const w of [win, popover]) {
-    if (w && !w.isDestroyed()) w.webContents.send(channel, payload);
+// Replaying the current state keeps a late-loading or reopened view in sync.
+function sendLookupState(target) {
+  if (target && !target.isDestroyed()) {
+    target.webContents.send(lookupState.channel, lookupState.payload);
   }
 }
 
+function publishLookup(channel, payload) {
+  lookupState = { channel, payload };
+  sendLookupState(win);
+  sendLookupState(popover);
+  updateTrayTitle();
+  closeDetailNotification();
+}
+
+function cancelLookup() {
+  const previous = refreshInFlight;
+  refreshInFlight = null;
+  previous?.cancel?.();
+}
+
 function refreshAndSend() {
-  // The refresh button, timer, network watcher, and startup path can all fire
-  // at nearly the same time. Share one request so they cannot accumulate
-  // pending sockets and response buffers (or let an older response win).
-  if (refreshInFlight) return refreshInFlight;
+  if (quitting || netChangeDebounce) return;
+  if (refreshInFlight) return refreshInFlight.promise;
+  if (Date.now() < retryAt) {
+    publishLookup('ip:error', { message: t.rateLimited, time: Date.now() });
+    return;
+  }
 
-  refreshInFlight = (async () => {
-    broadcast('ip:loading');
-    try {
-      const info = await fetchIpInfo();
-      lastInfo = { ...info, time: Date.now() };
-      broadcast('ip:update', lastInfo);
-      updateTrayTitle();
-    } catch (e) {
-      broadcast('ip:error', { message: e.message, time: Date.now() });
-    } finally {
-      refreshInFlight = null;
+  const request = {};
+  refreshInFlight = request;
+  publishLookup('ip:loading');
+  request.promise = fetchIpInfo(request).then(
+    (info) => {
+      if (request === refreshInFlight) publishLookup('ip:update', { ...info, time: Date.now() });
+    },
+    (error) => {
+      if (request === refreshInFlight) publishLookup('ip:error', { message: error.message, time: Date.now() });
     }
-  })();
-
-  return refreshInFlight;
+  ).finally(() => {
+    if (request === refreshInFlight) refreshInFlight = null;
+  });
+  return request.promise;
 }
 
 // ---------- Network-change auto refresh ----------
@@ -245,13 +313,13 @@ let netSigInFlight = false;
 function netInterfaceSig() {
   const ifaces = os.networkInterfaces();
   const parts = [];
-  for (const name of Object.keys(ifaces).sort()) {
+  for (const name of Object.keys(ifaces)) {
     for (const ni of ifaces[name] || []) {
       if (ni.internal) continue;
       parts.push(`${name}:${ni.family}:${ni.address}`);
     }
   }
-  return parts.join('|');
+  return parts.sort().join('|');
 }
 
 // Combine the interface signature with the proxy Chromium would use for the
@@ -259,18 +327,24 @@ function netInterfaceSig() {
 async function computeNetSig() {
   let proxy = '';
   try {
-    proxy = await session.defaultSession.resolveProxy('http://ip-api.com');
+    proxy = await session.defaultSession.resolveProxy(lookupUrl());
   } catch {}
   return netInterfaceSig() + '##' + proxy;
 }
 
 function onNetSig(sig) {
+  if (quitting) return;
   if (lastNetSig === null) {
     lastNetSig = sig; // first observation is just the baseline, no refresh
     return;
   }
   if (sig === lastNetSig) return;
   lastNetSig = sig;
+  // Quotas apply to the previous exit IP. A different network gets a fresh lookup.
+  retryAt = 0;
+  // Invalidate immediately, even if the old response arrives during debounce.
+  cancelLookup();
+  publishLookup('ip:loading');
   // A single transition emits several intermediate states (address dropped,
   // then re-acquired, proxy re-resolved); coalesce them into one refresh.
   if (netChangeDebounce) clearTimeout(netChangeDebounce);
@@ -303,6 +377,9 @@ function sendI18n(target) {
     ipLoading: t.ipLoading,
     labelLoc: t.labelLoc,
     closeTitle: t.closeTitle,
+    dragTitle: t.dragTitle,
+    refreshTitle: t.trayRefresh,
+    lang: t.apiLang,
     unknownLoc: t.unknownLoc,
     updatePrefix: t.updatePrefix,
     queryFailed: t.queryFailed,
@@ -315,13 +392,31 @@ function currentTheme() {
 }
 
 // ---------- Windows ----------
+function fitToWorkArea(bounds) {
+  const area = screen.getDisplayMatching(bounds).workArea;
+  return {
+    ...bounds,
+    x: Math.max(area.x, Math.min(bounds.x, area.x + area.width - bounds.width)),
+    y: Math.max(area.y, Math.min(bounds.y, area.y + area.height - bounds.height)),
+  };
+}
+
+function recoverFloatingWindow() {
+  if (mode !== 'floating' || !win || win.isDestroyed()) return;
+  const current = win.getBounds();
+  const next = fitToWorkArea(current);
+  if (current.x !== next.x || current.y !== next.y) win.setBounds(next);
+}
+
 function createFloatingWindow() {
-  const saved = config.bounds || {};
+  const saved = config.bounds
+    ? fitToWorkArea({ ...config.bounds, width: WIN_WIDTH, height: WIN_HEIGHT })
+    : {};
   win = new BrowserWindow({
     width: WIN_WIDTH,
     height: WIN_HEIGHT,
-    x: typeof saved.x === 'number' ? saved.x : undefined,
-    y: typeof saved.y === 'number' ? saved.y : undefined,
+    x: saved.x,
+    y: saved.y,
     icon: ICON_PATH,
     frame: false,
     transparent: true,
@@ -347,19 +442,47 @@ function createFloatingWindow() {
     const b = win.getBounds();
     config.bounds = { x: b.x, y: b.y };
     if (saveDebounce) clearTimeout(saveDebounce);
-    saveDebounce = setTimeout(() => saveConfig(config), 300);
+    saveDebounce = setTimeout(() => {
+      saveDebounce = null;
+      saveConfig(config);
+    }, 300);
   };
+  win.on('move', persistBounds);
   win.on('moved', persistBounds);
+  app.once('before-quit', () => {
+    if (saveDebounce) {
+      clearTimeout(saveDebounce);
+      saveConfig(config);
+    }
+  });
 
   win.webContents.on('did-finish-load', () => {
     sendI18n(win);
-    refreshAndSend();
+    sendLookupState(win);
+    if (lookupState.channel === 'ip:loading') refreshAndSend();
   });
+}
+
+function fallBackToFloating() {
+  // Creating the replacement first avoids a synchronous window-all-closed/quit.
+  const oldWindow = win;
+  mode = 'floating';
+  taskbarHwnd = null;
+  clearInterval(taskbarTimer);
+  clearInterval(fullscreenTimer);
+  clearTimeout(reassertTimer);
+  stopTaskbarDrag(false);
+  taskbarWin?.stopForegroundWatch();
+  createFloatingWindow();
+  destroyPopover();
+  if (oldWindow && !oldWindow.isDestroyed()) oldWindow.destroy();
+  if (tray) tray.setContextMenu(buildTrayMenu());
 }
 
 function createTaskbarWindow() {
   taskbarHwnd = null;
   taskbarHiddenForFullscreen = false;
+  missedLayouts = 0;
   win = new BrowserWindow({
     width: taskbarWidgetWidth,
     height: 48,
@@ -387,25 +510,20 @@ function createTaskbarWindow() {
   win.setAlwaysOnTop(true, 'screen-saver');
   win.loadFile('taskbar.html');
 
-  win.webContents.on('did-finish-load', () => {
-    sendI18n(win);
-    win.webContents.send('theme', currentTheme());
-    const hb = win.getNativeWindowHandle();
+  const overlay = win;
+  overlay.webContents.once('did-finish-load', async () => {
+    if (overlay !== win || quitting) return;
+    sendI18n(overlay);
+    overlay.webContents.send('theme', currentTheme());
+    if (!taskbarWin.getLayout()) return fallBackToFloating();
+    refreshAndSend();
+    // Wait for real button positions before placing an interactive overlay.
+    await taskbarWin.refreshTaskbarButtons();
+    if (quitting || overlay !== win || overlay.isDestroyed()) return;
+    const hb = overlay.getNativeWindowHandle();
     taskbarHwnd = hb.length >= 8 ? hb.readBigUInt64LE(0) : BigInt(hb.readUInt32LE(0));
-    // Place it over the taskbar before showing. If the taskbar can't be found,
-    // fall back to the regular floating card so the app stays usable.
-    if (!positionTaskbarWidget()) {
-      console.error('[main] taskbar not found, falling back to floating');
-      mode = 'floating';
-      destroyPopover();
-      win.destroy();
-      win = null;
-      createFloatingWindow();
-      return;
-    }
-    syncTaskbarFullscreenVisibility();
-    if (!taskbarHiddenForFullscreen) win.showInactive();
-    taskbarWin.refreshWidgetsButton();
+    if (!positionTaskbarWidget()) return fallBackToFloating();
+    if (syncTaskbarFullscreenVisibility()) overlay.showInactive();
     // Re-assert placement + z-order every second to follow taskbar resize / DPI
     // / theme / explorer restarts.
     taskbarTimer = setInterval(onTaskbarTick, 1000);
@@ -415,7 +533,6 @@ function createTaskbarWindow() {
     // every foreground change so the widget doesn't blink out until the next
     // tick.
     taskbarWin.startForegroundWatch(reassertTaskbarTopmost);
-    refreshAndSend();
   });
 }
 
@@ -428,26 +545,33 @@ function rectXYWH(r) {
   return { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top };
 }
 
-// Compute the widget's bounds (DIP) for the configured side, anchored to the
-// right of the weather button (left side) or the left of the system tray
-// (right side). Returns null if the taskbar can't be located.
+// Choose a free interval on the preferred side, including on left-aligned
+// taskbars. All edges must use the taskbar's DPI, even at a monitor boundary.
 function computeTaskbarBounds() {
   const layout = taskbarWin.getLayout();
   if (!layout) return null;
-  const tb = screen.screenToDipRect(null, rectXYWH(layout.taskbarRect));
-  const W = taskbarWidgetWidth;
-  let x;
-  if (taskbarSide() === 'right' && layout.trayRect) {
-    const tray = screen.screenToDipRect(null, rectXYWH(layout.trayRect));
-    x = tray.x - W - TASKBAR_GAP;
-  } else if (layout.widgetsRight != null) {
-    x = screen.screenToDipPoint({ x: layout.widgetsRight, y: layout.taskbarRect.top }).x + TASKBAR_GAP;
-  } else {
-    x = tb.x + TASKBAR_LEFT_MARGIN;
+  const rect = rectXYWH(layout.taskbarRect);
+  const tb = screen.screenToDipRect(null, rect);
+  const dip = x => tb.x + Math.round((x - rect.x) * tb.width / rect.width);
+  // Keep a conservative tray reserve if neither Win32 nor UIA can locate it.
+  const trayLeft = layout.trayLeft == null ? tb.x + tb.width - FALLBACK_TRAY_WIDTH : dip(layout.trayLeft);
+  const end = Math.min(tb.x + tb.width, trayLeft) - TASKBAR_GAP;
+  let start = tb.x + TASKBAR_LEFT_MARGIN;
+  const slots = [];
+  for (const { left, right } of layout.occupied.sort((a, b) => a.left - b.left)) {
+    if (dip(left) >= trayLeft) break;
+    if (dip(right) <= tb.x) continue;
+    const gapEnd = Math.min(end, dip(left) - TASKBAR_GAP);
+    if (gapEnd - start >= TASKBAR_MIN_WIDTH) slots.push({ start, end: gapEnd });
+    start = Math.max(start, dip(right) + TASKBAR_GAP);
   }
-  // Keep it within the taskbar horizontally.
-  x = Math.max(tb.x, Math.min(x, tb.x + tb.width - W));
-  return { x: Math.round(x), y: Math.round(tb.y), width: W, height: Math.round(tb.height) };
+  if (end - start >= TASKBAR_MIN_WIDTH) slots.push({ start, end });
+  if (!slots.length) return null;
+
+  const right = taskbarSide() === 'right';
+  const slot = right ? slots.at(-1) : slots[0];
+  const width = Math.min(taskbarWidgetWidth, slot.end - slot.start);
+  return { x: right ? slot.end - width : slot.start, y: tb.y, width, height: tb.height };
 }
 
 function positionTaskbarWidget() {
@@ -462,8 +586,8 @@ function positionTaskbarWidget() {
 // clamp it to a sane range, then resize + reposition so the refresh button hugs
 // the text (no fixed-width gap) while staying anchored to its taskbar side.
 function setTaskbarWidth(width) {
-  if (mode !== 'taskbar' || !win || win.isDestroyed()) return;
-  const w = Math.max(TASKBAR_MIN_WIDTH, Math.min(TASKBAR_MAX_WIDTH, Math.round(width || 0)));
+  if (mode !== 'taskbar' || !win || win.isDestroyed() || !Number.isFinite(width)) return;
+  const w = Math.max(TASKBAR_MIN_WIDTH, Math.min(TASKBAR_MAX_WIDTH, Math.round(width)));
   if (w === taskbarWidgetWidth) return;
   taskbarWidgetWidth = w;
   // Don't fight an in-progress drag; the next reposition picks up the new width.
@@ -473,30 +597,40 @@ function setTaskbarWidth(width) {
 // Our overlay normally sits in a topmost z-band so it remains visible above
 // the taskbar. Suppress it while another application owns a fullscreen monitor,
 // then restore it as soon as that application leaves fullscreen or loses focus.
-function syncTaskbarFullscreenVisibility() {
-  if (!win || win.isDestroyed() || !taskbarHwnd) return;
-  const shouldHide = taskbarWin.hasFullscreenForeground(taskbarHwnd);
-  if (shouldHide === taskbarHiddenForFullscreen) return;
-
-  taskbarHiddenForFullscreen = shouldHide;
-  if (shouldHide) {
-    if (popover && !popover.isDestroyed()) popover.hide();
-    win.hide();
-    return;
+function syncTaskbarFullscreenVisibility(checkLayout = false) {
+  if (!win || win.isDestroyed() || !taskbarHwnd) return false;
+  if (taskbarWin.hasFullscreenForeground(taskbarHwnd)) {
+    if (!taskbarHiddenForFullscreen) {
+      taskbarHiddenForFullscreen = true;
+      stopTaskbarDrag(false);
+      if (popover && !popover.isDestroyed()) popover.hide();
+      win.hide();
+    }
+    return false;
   }
 
-  if (positionTaskbarWidget()) win.showInactive();
+  const needsShow = taskbarHiddenForFullscreen || missedLayouts > 0;
+  if (!checkLayout && !taskbarHiddenForFullscreen) return !needsShow;
+  taskbarHiddenForFullscreen = false;
+  if (!positionTaskbarWidget()) {
+    // Don't cover native buttons while Explorer restarts or the bar is full.
+    if (!missedLayouts) {
+      win.hide();
+      if (popover && !popover.isDestroyed()) popover.hide();
+      taskbarWin.refreshTaskbarButtons();
+    }
+    if (++missedLayouts >= 5) fallBackToFloating();
+    return false;
+  }
+  missedLayouts = 0;
+  if (needsShow) win.showInactive();
+  return true;
 }
 
 function onTaskbarTick() {
-  if (!win || win.isDestroyed() || draggingTaskbar) return;
-  syncTaskbarFullscreenVisibility();
-  if (taskbarHiddenForFullscreen) return;
-  positionTaskbarWidget();
-  if (taskbarHwnd) taskbarWin.assertTopmost(taskbarHwnd);
-  // Re-check the weather button every ~10s (it appears/disappears or changes
-  // width when Widgets is toggled or the forecast text changes).
-  if (++taskbarTick % 10 === 0) taskbarWin.refreshWidgetsButton();
+  if (draggingTaskbar || !syncTaskbarFullscreenVisibility(true)) return;
+  if (++taskbarTick % 10 === 0) taskbarWin.refreshTaskbarButtons();
+  taskbarWin.assertTopmost(taskbarHwnd);
 }
 
 // Fired by the foreground-change hook. Re-assert z-order at once, then once more
@@ -504,15 +638,13 @@ function onTaskbarTick() {
 // the event, so a single immediate call can lose the race.
 function reassertTaskbarTopmost() {
   if (!win || win.isDestroyed() || draggingTaskbar || !taskbarHwnd) return;
-  syncTaskbarFullscreenVisibility();
-  if (taskbarHiddenForFullscreen) return;
+  if (!syncTaskbarFullscreenVisibility()) return;
   taskbarWin.assertTopmost(taskbarHwnd);
   if (reassertTimer) clearTimeout(reassertTimer);
   reassertTimer = setTimeout(() => {
     reassertTimer = null;
     if (win && !win.isDestroyed() && !draggingTaskbar && taskbarHwnd) {
-      syncTaskbarFullscreenVisibility();
-      if (taskbarHiddenForFullscreen) return;
+      if (!syncTaskbarFullscreenVisibility()) return;
       taskbarWin.assertTopmost(taskbarHwnd);
     }
   }, 50);
@@ -606,9 +738,7 @@ function createPopover() {
   popover.loadFile('popover.html');
   popover.webContents.on('did-finish-load', () => {
     sendI18n(popover);
-    // menubar mode has no primary window, so the popover kicks off the first
-    // lookup once it has loaded.
-    if (mode === 'menubar') refreshAndSend();
+    sendLookupState(popover);
   });
 }
 
@@ -626,32 +756,24 @@ function positionPopover() {
     // popover directly above its current bounds.
     if (!win || win.isDestroyed()) return;
     const wb = win.getBounds();
-    popover.setBounds({
+    popover.setBounds(fitToWorkArea({
       x: Math.round(wb.x),
       y: Math.round(wb.y) - pb.height - 6,
       width: pb.width,
       height: pb.height,
-    });
-  } else if (mode === 'menubar' && tray) {
-    const b = tray.getBounds();
-    popover.setBounds({
-      x: Math.round(b.x + b.width / 2 - pb.width / 2),
-      y: Math.round(b.y + b.height + 4),
-      width: pb.width,
-      height: pb.height,
-    });
+    }));
   }
 }
 
 function showPopover() {
   if (!popover || popover.isDestroyed()) return;
-  if (draggingTaskbar) return; // don't pop the detail card mid-drag
+  if (draggingTaskbar || taskbarHiddenForFullscreen || missedLayouts) return;
   if (popoverHideTimer) {
     clearTimeout(popoverHideTimer);
     popoverHideTimer = null;
   }
   positionPopover();
-  if (lastInfo) popover.webContents.send('ip:update', lastInfo);
+  sendLookupState(popover);
   popover.showInactive();
 }
 
@@ -668,14 +790,11 @@ function hidePopover() {
 function updateTrayTitle() {
   if (mode !== 'menubar' || !tray) return;
   const field = config.menubarField || 'loc';
-  let text = t.ipLoading;
-  if (lastInfo) {
-    text =
-      field === 'ip'
-        ? lastInfo.ip
-        : field === 'isp'
-        ? lastInfo.isp || lastInfo.location
-        : lastInfo.location;
+  const { channel, payload } = lookupState;
+  let text = channel === 'ip:error' ? t.queryFailed : t.ipLoading;
+  if (channel === 'ip:update') {
+    const fields = { ip: payload.ip, isp: payload.isp, loc: payload.location };
+    text = fields[field] || payload.location || payload.ip;
   }
   tray.setTitle(' ' + (text || ''));
 }
@@ -692,19 +811,24 @@ function closeDetailNotification() {
 }
 
 function detailNotificationBody() {
-  if (!lastInfo) return t.ipLoading;
+  if (lookupState.channel === 'ip:loading') return t.ipLoading;
+  const info = lookupState.payload;
+  if (lookupState.channel === 'ip:error') return t.queryFailed + ' — ' + info.message;
   const lines = [
-    `${t.labelIp}: ${lastInfo.ip}`,
-    `${t.labelLoc}: ${lastInfo.location || t.unknownLoc}`,
+    `${t.labelIp}: ${info.ip}`,
+    `${t.labelLoc}: ${info.location || t.unknownLoc}`,
   ];
-  if (lastInfo.isp) lines.push(`${t.labelIsp}: ${lastInfo.isp}`);
-  if (lastInfo.time) lines.push(`${t.updatePrefix}${new Date(lastInfo.time).toLocaleTimeString()}`);
+  if (info.isp) lines.push(`${t.labelIsp}: ${info.isp}`);
+  lines.push(`${t.updatePrefix}${new Date(info.time).toLocaleTimeString()}`);
   return lines.join('\n');
 }
 
-async function showTrayDetailNotification() {
-  if (mode !== 'menubar' || !Notification.isSupported()) return;
-  if (!lastInfo) await refreshAndSend();
+function showTrayDetailNotification() {
+  if (mode !== 'menubar') return;
+  if (!Notification.isSupported()) {
+    tray.popUpContextMenu(buildTrayMenu());
+    return;
+  }
   closeDetailNotification();
   detailNotification = new Notification({
     title: t.tooltip,
@@ -720,21 +844,41 @@ async function showTrayDetailNotification() {
       detailNotificationTimer = null;
     }
   });
-  detailNotification.show();
+  notification.on('failed', () => {
+    if (detailNotification !== notification || quitting) return;
+    closeDetailNotification();
+    tray.popUpContextMenu(buildTrayMenu());
+  });
   detailNotificationTimer = setTimeout(closeDetailNotification, 6000);
+  notification.show();
 }
 
-function buildTrayMenu(showWindow) {
+function showWindow() {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  if (mode === 'taskbar') {
+    if (!syncTaskbarFullscreenVisibility()) return;
+    win.showInactive();
+  } else {
+    recoverFloatingWindow();
+    win.show();
+  }
+  win.setAlwaysOnTop(true, 'screen-saver');
+}
+
+function buildTrayMenu() {
   const items = [];
   if (mode === 'floating') items.push({ label: t.trayShow, click: showWindow });
   items.push({ label: t.trayRefresh, click: () => refreshAndSend() });
   if (mode === 'menubar') {
+    for (const line of detailNotificationBody().split('\n')) {
+      items.push({ label: line, enabled: false });
+    }
     const field = config.menubarField || 'loc';
     const setField = (f) => {
       config.menubarField = f;
       saveConfig(config);
       updateTrayTitle();
-      if (mode !== 'menubar') tray.setContextMenu(buildTrayMenu(showWindow));
     };
     items.push({ type: 'separator' });
     items.push({
@@ -771,37 +915,29 @@ function createTray() {
   }
   try {
     tray = new Tray(icon);
-  } catch {
+  } catch (error) {
+    console.error('[main] system tray unavailable', error);
+    if (mode !== 'floating') fallBackToFloating();
     return;
   }
-  const showWindow = () => {
-    if (!win || win.isDestroyed()) return;
-    if (win.isMinimized()) win.restore();
-    if (mode === 'taskbar') {
-      syncTaskbarFullscreenVisibility();
-      if (taskbarHiddenForFullscreen) return;
-    }
-    win.show();
-    win.setAlwaysOnTop(true, 'screen-saver');
-  };
 
   if (mode === 'menubar') {
     updateTrayTitle();
     tray.setIgnoreDoubleClickEvents(true);
     tray.on('click', (event) => {
       if (event && event.ctrlKey) {
-        tray.popUpContextMenu(buildTrayMenu(showWindow));
+        tray.popUpContextMenu(buildTrayMenu());
       } else {
         showTrayDetailNotification();
       }
     });
-    tray.on('right-click', () => tray.popUpContextMenu(buildTrayMenu(showWindow)));
+    tray.on('right-click', () => tray.popUpContextMenu(buildTrayMenu()));
   } else {
     // Double-clicking the tray icon also brings the widget back.
     tray.on('double-click', showWindow);
   }
   tray.setToolTip(t.tooltip);
-  tray.setContextMenu(mode === 'menubar' ? null : buildTrayMenu(showWindow));
+  tray.setContextMenu(mode === 'menubar' ? null : buildTrayMenu());
 }
 
 // ---------- IPC ----------
@@ -813,12 +949,12 @@ ipcMain.on('taskbar:dragStart', startTaskbarDrag);
 ipcMain.on('taskbar:dragEnd', () => stopTaskbarDrag(true));
 ipcMain.on('taskbar:resize', (_e, width) => setTaskbarWidth(width));
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   // Resolve UI language from the OS locale (Chinese → zh, otherwise English).
   t = app.getLocale().toLowerCase().startsWith('zh') ? STRINGS.zh : STRINGS.en;
 
   // Follow the OS proxy configuration so the IP lookup reflects the proxy.
-  session.defaultSession.setProxy({ mode: 'system' }).catch(() => {});
+  await session.defaultSession.setProxy({ mode: 'system' }).catch(() => {});
 
   if (mode === 'taskbar') {
     createTaskbarWindow();
@@ -828,6 +964,9 @@ app.whenReady().then(() => {
   }
   createTray();
   if (mode === 'menubar') refreshAndSend();
+
+  screen.on('display-removed', recoverFloatingWindow);
+  screen.on('display-metrics-changed', recoverFloatingWindow);
 
   // Keep the embedded taskbar widget legible when the OS theme flips.
   nativeTheme.on('updated', () => {
@@ -856,6 +995,9 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', () => {
+  quitting = true;
+  cancelLookup();
+  if (popoverHideTimer) clearTimeout(popoverHideTimer);
   if (refreshTimer) clearInterval(refreshTimer);
   if (netWatchTimer) clearInterval(netWatchTimer);
   if (netChangeDebounce) clearTimeout(netChangeDebounce);

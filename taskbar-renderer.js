@@ -10,6 +10,8 @@ let T = {
 
 window.ipApi.onI18n((strings) => {
   T = strings;
+  document.documentElement.lang = T.lang;
+  $('refresh').title = T.refreshTitle;
   $('ip').textContent = T.ipLoading;
   scheduleWidth();
 });
@@ -40,6 +42,9 @@ function scheduleWidth() {
 
 window.ipApi.onLoading(() => {
   setDot('loading');
+  $('ip').textContent = T.ipLoading;
+  $('loc').textContent = '—';
+  scheduleWidth();
 });
 
 window.ipApi.onUpdate((data) => {

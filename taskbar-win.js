@@ -1,13 +1,9 @@
 // Windows-only helpers for the taskbar overlay widget.
 //
-// We render the widget as a normal top-level, always-on-top, non-activating,
-// layered window positioned *over* the taskbar (rather than reparenting it into
-// "Shell_TrayWnd"). So this module's job is just to report taskbar geometry —
-// the taskbar rect, the system-tray rect (the right anchor) and the weather /
-// Widgets button's right edge (the left anchor) — plus two small helpers used
-// while dragging: keep our window's z-order above the (topmost) taskbar, and
-// read the physical mouse-button state.
-//
+// The overlay is a top-level window above Shell_TrayWnd. Win32 supplies
+// taskbar, tray and monitor bounds. UI Automation fills in the individual
+// button locations missing from the compositor's native window hierarchy.
+
 // All native calls go through koffi (FFI) and are wrapped so failures degrade
 // gracefully. Only require() this module on Windows.
 
@@ -16,6 +12,7 @@ const { execFile } = require('child_process');
 
 const user32 = koffi.load('user32.dll');
 const shell32 = koffi.load('shell32.dll');
+const dwmapi = koffi.load('dwmapi.dll');
 
 // ---- Win32 type / function bindings ----
 // HWNDs are passed as pointer-sized unsigned integers (uintptr_t); on x64 a
@@ -55,14 +52,17 @@ const SetWindowPos = user32.func('SetWindowPos', 'bool', [
 ]);
 const GetAsyncKeyState = user32.func('GetAsyncKeyState', 'short', ['int']);
 const GetForegroundWindow = user32.func('GetForegroundWindow', 'uintptr_t', []);
-const EnumWindows = user32.func('EnumWindows', 'bool', [
-  'void *', 'intptr_t',
+const GetAncestor = user32.func('GetAncestor', 'uintptr_t', ['uintptr_t', 'uint']);
+const GetClassNameW = user32.func('GetClassNameW', 'int', ['uintptr_t', 'void *', 'int']);
+const IsZoomed = user32.func('IsZoomed', 'bool', ['uintptr_t']);
+const DwmGetWindowAttribute = dwmapi.func('DwmGetWindowAttribute', 'long', [
+  'uintptr_t', 'uint', koffi.out(koffi.pointer('uint32')), 'uint',
 ]);
 const IsWindowVisible = user32.func('IsWindowVisible', 'bool', ['uintptr_t']);
 const IsIconic = user32.func('IsIconic', 'bool', ['uintptr_t']);
 const MonitorFromWindow = user32.func('MonitorFromWindow', 'uintptr_t', ['uintptr_t', 'uint']);
 const GetMonitorInfoW = user32.func('GetMonitorInfoW', 'bool', [
-  'uintptr_t', koffi.out(koffi.pointer(MONITORINFO)),
+  'uintptr_t', koffi.inout(koffi.pointer(MONITORINFO)),
 ]);
 // Windows exposes this notification state for fullscreen / presentation
 // activity. Window geometry alone is unreliable for many games.
@@ -76,9 +76,6 @@ const SHQueryUserNotificationState = shell32.func('SHQueryUserNotificationState'
 const WinEventProc = koffi.proto(
   'void __stdcall WinEventProc(void* hook, uint32 event, uintptr_t hwnd, ' +
     'int32 idObject, int32 idChild, uint32 idEventThread, uint32 dwmsEventTime)'
-);
-const EnumWindowsProc = koffi.proto(
-  'bool __stdcall EnumWindowsProc(uintptr_t hwnd, intptr_t lParam)'
 );
 const SetWinEventHook = user32.func('SetWinEventHook', 'void*', [
   'uint32', 'uint32', 'uintptr_t', koffi.pointer(WinEventProc), 'uint32', 'uint32', 'uint32',
@@ -96,7 +93,9 @@ const EVENT_SYSTEM_FOREGROUND = 0x0003;
 const WINEVENT_OUTOFCONTEXT = 0x0000;
 const WINEVENT_SKIPOWNPROCESS = 0x0002;
 const S_OK = 0;
-const QUNS_BUSY = 2;
+const GA_ROOTOWNER = 3;
+const DWMWA_CLOAKED = 14;
+const SHELL_CLASSES = new Set(['Progman', 'WorkerW', 'Shell_TrayWnd', 'Shell_SecondaryTrayWnd']);
 const QUNS_RUNNING_D3D_FULL_SCREEN = 3;
 const QUNS_PRESENTATION_MODE = 4;
 
@@ -138,117 +137,101 @@ function coversMonitor(rect, monitorRect) {
     rect.bottom >= monitorRect.bottom - tolerance;
 }
 
-function isFullscreenOrPresentationActive() {
-  try {
-    const state = [0];
-    if (SHQueryUserNotificationState(state) !== S_OK) return false;
-    // Windows Fullscreen Optimizations commonly reports games as QUNS_BUSY
-    // rather than the narrower QUNS_RUNNING_D3D_FULL_SCREEN. Treat the
-    // notification-suppression presentation state the same way: the panel
-    // should not remain over an uninterrupted full-screen experience.
-    return state[0] === QUNS_BUSY ||
-      state[0] === QUNS_RUNNING_D3D_FULL_SCREEN ||
-      state[0] === QUNS_PRESENTATION_MODE;
-  } catch {
-    return false;
-  }
+function isAppWindow(hwnd, monitor) {
+  if (!hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+  if (toHandle(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) !== monitor) return false;
+  const name = Buffer.alloc(512);
+  const length = GetClassNameW(hwnd, name, 256);
+  if (!length || SHELL_CLASSES.has(name.toString('utf16le', 0, length * 2))) return false;
+
+  const cloaked = [0];
+  return DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, cloaked, 4) !== S_OK || !cloaked[0];
 }
 
-function isFullscreenWindow(hwnd) {
-  const windowRect = rectOf(hwnd);
-  const clientRect = clientRectOf(hwnd);
-  const monitor = toHandle(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
-  if (!windowRect || !monitor) return false;
-
-  const info = { cbSize: koffi.sizeof(MONITORINFO) };
-  if (!GetMonitorInfoW(monitor, info) || !info.rcMonitor) return false;
-  return coversMonitor(windowRect, info.rcMonitor) || coversMonitor(clientRect, info.rcMonitor);
-}
-
-// Some DX12 and borderless games do not report their rendering window as the
-// foreground HWND. Look for another visible, non-minimized top-level window
-// that fills its monitor as a final fallback. This intentionally excludes our
-// own non-activating overlay via `ownHwnd`.
-function hasVisibleFullscreenWindow(ownHwnd) {
-  let callback = null;
-  let fullscreenFound = false;
-  try {
-    callback = koffi.register((hwnd) => {
-      try {
-        const candidate = toHandle(hwnd);
-        if (!candidate || (ownHwnd && candidate === toHandle(ownHwnd)) ||
-          !IsWindowVisible(candidate) || IsIconic(candidate)) {
-          return true;
-        }
-        if (isFullscreenWindow(candidate)) {
-          fullscreenFound = true;
-          return false; // stop enumerating once a match is found
-        }
-      } catch {}
-      return true;
-    }, koffi.pointer(EnumWindowsProc));
-    EnumWindows(callback, 0);
-  } catch {}
-  finally {
-    try {
-      if (callback) koffi.unregister(callback);
-    } catch {}
+function isFullscreenWindow(hwnd, monitorRect) {
+  const client = clientRectOf(hwnd);
+  // Auto-hidden taskbars leave just a few pixels outside the work area.
+  // A maximized window's resize border alone can cover those pixels.
+  if (IsZoomed(hwnd)) {
+    return !!client && client.left <= monitorRect.left && client.top <= monitorRect.top &&
+      client.right >= monitorRect.right && client.bottom >= monitorRect.bottom;
   }
-  return fullscreenFound;
+  return coversMonitor(rectOf(hwnd), monitorRect) || coversMonitor(client, monitorRect);
 }
 
 function findTaskbar() {
   return toHandle(FindWindowW('Shell_TrayWnd', null));
 }
 
-// ---- Weather / Widgets button (left anchor) ----
-// The native weather/Widgets button isn't a real HWND — it lives inside the
-// taskbar's XAML/composition surface — so we locate it through UI Automation
-// (by its stable AutomationId "WidgetsButton") and read its bounding rect.
-// Run out-of-process via PowerShell; the lookup is ~250ms so callers poll it
-// occasionally. Output: "x,y,w,h" (screen px) or empty.
+// Query only visible button geometry. Never collect titles or app names.
+// This includes the Start button and running apps even with left alignment.
 const UIA_PROBE = [
-  "$ErrorActionPreference='SilentlyContinue'",
+  "$ErrorActionPreference='Stop'",
   'Add-Type -AssemblyName UIAutomationClient',
   'Add-Type -AssemblyName UIAutomationTypes',
   '$ae=[System.Windows.Automation.AutomationElement]',
-  '$root=$ae::RootElement',
   "$tc=New-Object System.Windows.Automation.PropertyCondition($ae::ClassNameProperty,'Shell_TrayWnd')",
-  '$tray=$root.FindFirst([System.Windows.Automation.TreeScope]::Children,$tc)',
+  '$tray=$ae::RootElement.FindFirst([System.Windows.Automation.TreeScope]::Children,$tc)',
   'if($tray){',
-  "  $ic=New-Object System.Windows.Automation.PropertyCondition($ae::AutomationIdProperty,'WidgetsButton')",
-  '  $b=$tray.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$ic)',
-  "  if($b){$r=$b.Current.BoundingRectangle; Write-Output ('{0},{1},{2},{3}' -f [int]$r.X,[int]$r.Y,[int]$r.Width,[int]$r.Height)}",
+  '  $bc=New-Object System.Windows.Automation.PropertyCondition($ae::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button)',
+  '  foreach($button in $tray.FindAll([System.Windows.Automation.TreeScope]::Descendants,$bc)){',
+  '    $item=$button.Current',
+  '    $r=$item.BoundingRectangle',
+  '    if(!$item.IsOffscreen -and $r.Width -gt 0){',
+  "      Write-Output ('{0},{1},{2}' -f [int]$r.Left,[int]$r.Right,[int]($item.ClassName -like 'SystemTray.*'))",
+  '    }',
+  '  }',
   '}',
 ].join('\n');
 
-let widgetsButtonRight = null; // screen-x of the weather button's right edge, or null
-
-function refreshWidgetsButton() {
+let buttons = [];
+function refreshTaskbarButtons() {
   const encoded = Buffer.from(UIA_PROBE, 'utf16le').toString('base64');
-  execFile(
-    'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
-    { timeout: 4000, windowsHide: true },
-    (err, stdout) => {
-      if (err) return; // keep the last known value on failure
-      const m = String(stdout).trim().match(/^(-?\d+),(-?\d+),(-?\d+),(-?\d+)/);
-      widgetsButtonRight = m ? parseInt(m[1], 10) + parseInt(m[3], 10) : null;
-    }
-  );
+  return new Promise(resolve => {
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+      { timeout: 4000, windowsHide: true },
+      (err, stdout) => {
+        if (!err) {
+          buttons = stdout.trim().split(/\r?\n/)
+            .filter(line => /^-?\d+,-?\d+,[01]$/.test(line))
+            .map(line => line.split(',').map(Number));
+        }
+        resolve();
+      }
+    );
+  });
 }
 
-// Current taskbar geometry in physical (screen) pixels, or null if the taskbar
-// can't be found. trayRect is the system-tray/clock region (right anchor);
-// widgetsRight is the weather button's right edge (left anchor) or null.
-function getLayout() {
+function childRect(parent, name) {
+  const child = toHandle(FindWindowExW(parent, 0n, name, null));
+  return child ? rectOf(child) : null;
+}
+
+function readTaskbarLayout() {
   const tray = findTaskbar();
   if (!tray) return null;
   const taskbarRect = rectOf(tray);
-  if (!taskbarRect) return null;
-  const trayNotify = toHandle(FindWindowExW(tray, 0n, 'TrayNotifyWnd', null));
-  const trayRect = trayNotify ? rectOf(trayNotify) : null;
-  return { taskbarRect, trayRect, widgetsRight: widgetsButtonRight };
+  if (!taskbarRect || taskbarRect.right <= taskbarRect.left || taskbarRect.bottom <= taskbarRect.top) {
+    return null;
+  }
+  const trayRect = childRect(tray, 'TrayNotifyWnd');
+  const apps = childRect(tray, 'ReBarWindow32');
+  const occupied = buttons.map(([left, right]) => ({ left, right }));
+  if (apps && apps.right - apps.left < taskbarRect.right - taskbarRect.left) occupied.push(apps);
+  const trayEdges = buttons.filter(([, , isTray]) => isTray).map(([left]) => left);
+  if (trayRect) trayEdges.push(trayRect.left);
+  return { taskbarRect, occupied, trayLeft: trayEdges.length ? Math.min(...trayEdges) : null };
+}
+
+function getLayout() {
+  try {
+    return readTaskbarLayout();
+  } catch (error) {
+    console.error('[taskbar] failed to read layout', error);
+    return null;
+  }
 }
 
 // Re-assert our window's z-order above the (topmost) taskbar without moving,
@@ -270,25 +253,27 @@ function isLeftMouseDown() {
   }
 }
 
-// True when the active, non-IPWindow window covers its entire monitor. A
-// maximized normal window only covers the monitor work area (which excludes the
-// taskbar), so it is deliberately not treated as fullscreen.
+// Test only the foreground app and its owner on the overlay's monitor.
+// An unrelated background window or the shell desktop can fill a screen too.
 function hasFullscreenForeground(ownHwnd) {
   try {
-    // Exclusive Direct3D games can use a proxy or otherwise non-fullscreen
-    // top-level HWND, which makes their bounds impossible to trust. Ask the
-    // shell first; then use geometry as the fallback for browser F11 and
-    // borderless fullscreen windows.
-    if (isFullscreenOrPresentationActive()) return true;
+    const state = [0];
+    const shellState = SHQueryUserNotificationState(state) === S_OK ? state[0] : 0;
+    if (shellState === QUNS_PRESENTATION_MODE) return true;
 
     const foreground = toHandle(GetForegroundWindow());
-    if (!foreground) return hasVisibleFullscreenWindow(ownHwnd);
-    if (ownHwnd && foreground === toHandle(ownHwnd)) {
-      return hasVisibleFullscreenWindow(ownHwnd);
-    }
+    if (!foreground || foreground === ownHwnd) return false;
+    const monitor = toHandle(MonitorFromWindow(ownHwnd, MONITOR_DEFAULTTONEAREST));
+    if (!monitor || !isAppWindow(foreground, monitor)) return false;
+    // QUNS_BUSY is ambiguous. Only exclusive Direct3D overrides geometry.
+    if (shellState === QUNS_RUNNING_D3D_FULL_SCREEN) return true;
 
-    if (isFullscreenWindow(foreground)) return true;
-    return hasVisibleFullscreenWindow(ownHwnd);
+    const info = { cbSize: koffi.sizeof(MONITORINFO) };
+    if (!GetMonitorInfoW(monitor, info)) return false;
+    if (isFullscreenWindow(foreground, info.rcMonitor)) return true;
+    const owner = toHandle(GetAncestor(foreground, GA_ROOTOWNER));
+    return owner !== foreground && owner !== ownHwnd && isAppWindow(owner, monitor) &&
+      isFullscreenWindow(owner, info.rcMonitor);
   } catch {
     return false;
   }
@@ -342,7 +327,7 @@ function stopForegroundWatch() {
 
 module.exports = {
   getLayout,
-  refreshWidgetsButton,
+  refreshTaskbarButtons,
   assertTopmost,
   isLeftMouseDown,
   hasFullscreenForeground,

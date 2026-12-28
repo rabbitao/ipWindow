@@ -14,6 +14,8 @@ let T = {
 
 window.ipApi.onI18n((strings) => {
   T = strings;
+  document.documentElement.lang = T.lang;
+  $('drag-handle').title = T.dragTitle;
   $('ip').textContent = T.ipLoading;
   $('label-loc').textContent = T.labelLoc;
   $('close').title = T.closeTitle;
@@ -32,6 +34,10 @@ function fmtTime(ts) {
 
 window.ipApi.onLoading(() => {
   setDot('loading');
+  $('ip').textContent = T.ipLoading;
+  $('loc').textContent = '—';
+  $('isp').textContent = '';
+  $('time').textContent = '';
 });
 
 window.ipApi.onUpdate((data) => {
@@ -46,6 +52,7 @@ window.ipApi.onError((data) => {
   setDot('err');
   $('ip').textContent = T.queryFailed;
   $('loc').textContent = data.message || T.networkError;
+  $('isp').textContent = '';
   $('time').textContent = fmtTime(data.time);
 });
 
